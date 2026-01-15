@@ -2,12 +2,14 @@
 //  SubscriptionManager.swift
 //  NurtureLocal
 //
-//  Manages subscription state and entitlements
+//  Manages subscription state and entitlements using StoreKit 2
+//  100% on-device - no backend required
 //
 
 import Foundation
 import SwiftData
 import Combine
+import StoreKit
 
 @MainActor
 final class SubscriptionManager: ObservableObject {
@@ -15,10 +17,12 @@ final class SubscriptionManager: ObservableObject {
     @Published private(set) var currentTier: SubscriptionTier = .free
     @Published private(set) var aiQuestionsRemaining: Int = 5
     @Published private(set) var isLoading = false
+    @Published private(set) var subscriptionStatus: SubscriptionStatus = .none
     @Published var showPaywall = false
+    @Published var errorMessage: String?
 
-    // MARK: - Private
-    private let stripeService = StripeService.shared
+    // MARK: - Dependencies
+    private let storeKit = StoreKitManager.shared
     private var userProfile: UserProfile?
     private var modelContext: ModelContext?
     private var cancellables = Set<AnyCancellable>()
@@ -29,18 +33,69 @@ final class SubscriptionManager: ObservableObject {
     // MARK: - Initialization
     init() {
         loadCachedState()
+        setupStoreKitObserver()
     }
 
     func configure(with modelContext: ModelContext) {
         self.modelContext = modelContext
         Task {
             await loadUserProfile()
+            await syncWithStoreKit()
         }
+    }
+
+    // MARK: - StoreKit Observer
+    private func setupStoreKitObserver() {
+        // Observe StoreKit purchase changes
+        storeKit.$purchasedProductIDs
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] purchasedIDs in
+                Task { @MainActor in
+                    await self?.handlePurchaseUpdate(purchasedIDs: purchasedIDs)
+                }
+            }
+            .store(in: &cancellables)
+
+        storeKit.$isLoading
+            .assign(to: &$isLoading)
+
+        storeKit.$errorMessage
+            .assign(to: &$errorMessage)
+    }
+
+    private func handlePurchaseUpdate(purchasedIDs: Set<String>) async {
+        if !purchasedIDs.isEmpty {
+            currentTier = .pro
+            subscriptionStatus = await storeKit.subscriptionStatus()
+
+            // Update UserProfile
+            if let expirationDate = extractExpirationDate(from: subscriptionStatus) {
+                userProfile?.upgradeToPro(expiresAt: expirationDate)
+            } else if case .lifetime = subscriptionStatus {
+                userProfile?.upgradeToLifetime()
+            }
+        } else {
+            currentTier = .free
+            subscriptionStatus = .none
+            userProfile?.cancelSubscription()
+        }
+
+        if let profile = userProfile {
+            updateState(from: profile)
+        }
+
+        saveState()
+    }
+
+    private func extractExpirationDate(from status: SubscriptionStatus) -> Date? {
+        if case .active(let expiresAt, _) = status {
+            return expiresAt
+        }
+        return nil
     }
 
     // MARK: - State Management
     private func loadCachedState() {
-        // Load from UserDefaults for quick startup
         currentTier = UserDefaults.standard.string(forKey: "subscriptionTier")
             .flatMap { SubscriptionTier(rawValue: $0) } ?? .free
         aiQuestionsRemaining = UserDefaults.standard.integer(forKey: "aiQuestionsRemaining")
@@ -48,6 +103,11 @@ final class SubscriptionManager: ObservableObject {
         if aiQuestionsRemaining == 0 && currentTier == .free {
             aiQuestionsRemaining = freeQuestionLimit
         }
+    }
+
+    private func saveState() {
+        UserDefaults.standard.set(currentTier.rawValue, forKey: "subscriptionTier")
+        UserDefaults.standard.set(aiQuestionsRemaining, forKey: "aiQuestionsRemaining")
     }
 
     private func loadUserProfile() async {
@@ -59,7 +119,6 @@ final class SubscriptionManager: ObservableObject {
             profile.resetDailyQuestionsIfNeeded()
             updateState(from: profile)
         } else {
-            // Create new profile
             let newProfile = UserProfile()
             modelContext.insert(newProfile)
             try? modelContext.save()
@@ -71,15 +130,21 @@ final class SubscriptionManager: ObservableObject {
     private func updateState(from profile: UserProfile) {
         currentTier = profile.subscriptionTier
         aiQuestionsRemaining = profile.remainingAIQuestions
+        saveState()
+    }
 
-        // Cache to UserDefaults
-        UserDefaults.standard.set(currentTier.rawValue, forKey: "subscriptionTier")
-        UserDefaults.standard.set(aiQuestionsRemaining, forKey: "aiQuestionsRemaining")
+    private func syncWithStoreKit() async {
+        await storeKit.updatePurchasedProducts()
+        subscriptionStatus = await storeKit.subscriptionStatus()
+
+        if storeKit.isPro {
+            currentTier = .pro
+        }
     }
 
     // MARK: - Entitlements
     var isPro: Bool {
-        currentTier == .pro
+        currentTier == .pro || storeKit.isPro
     }
 
     var canUseAI: Bool {
@@ -90,7 +155,7 @@ final class SubscriptionManager: ObservableObject {
         isPro
     }
 
-    var canUseCloudSync: Bool {
+    var canUseAdvancedAnalytics: Bool {
         isPro
     }
 
@@ -104,8 +169,10 @@ final class SubscriptionManager: ObservableObject {
 
         if !isPro {
             aiQuestionsRemaining = max(0, aiQuestionsRemaining - 1)
-            UserDefaults.standard.set(aiQuestionsRemaining, forKey: "aiQuestionsRemaining")
+            saveState()
         }
+
+        try? modelContext?.save()
     }
 
     func checkAndShowPaywallIfNeeded() -> Bool {
@@ -116,103 +183,44 @@ final class SubscriptionManager: ObservableObject {
         return false
     }
 
-    // MARK: - Purchase Flow
-    func purchaseProMonthly() async throws {
-        try await purchase(product: StripeService.ProductConfig.proMonthly)
+    // MARK: - Purchase Flow (StoreKit 2)
+    var products: [Product] {
+        storeKit.products
     }
 
-    func purchaseProYearly() async throws {
-        try await purchase(product: StripeService.ProductConfig.proYearly)
+    func purchase(_ product: Product) async throws {
+        _ = try await storeKit.purchase(product)
     }
 
-    private func purchase(product: StripeProduct) async throws {
-        isLoading = true
-        defer { isLoading = false }
-
-        // Prepare payment sheet
-        try await stripeService.preparePaymentSheet(for: product)
-
-        // Present and handle result
-        let result = await stripeService.presentPaymentSheet()
-
-        switch result {
-        case .completed:
-            await handleSuccessfulPurchase()
-        case .canceled:
-            break
-        case .failed(let error):
-            throw error
+    func purchaseMonthly() async throws {
+        guard let product = storeKit.product(for: .proMonthly) else {
+            throw SubscriptionError.productNotFound
         }
+        try await purchase(product)
     }
 
-    private func handleSuccessfulPurchase() async {
-        // Update local state optimistically
-        currentTier = .pro
-
-        // Update UserProfile
-        let expirationDate = Calendar.current.date(byAdding: .month, value: 1, to: Date()) ?? Date()
-        userProfile?.upgradeToProWithStripe(
-            customerId: "cus_xxx", // Would come from actual response
-            expiresAt: expirationDate
-        )
-
-        if let profile = userProfile {
-            updateState(from: profile)
+    func purchaseYearly() async throws {
+        guard let product = storeKit.product(for: .proYearly) else {
+            throw SubscriptionError.productNotFound
         }
-
-        // Sync with backend
-        await syncSubscriptionStatus()
+        try await purchase(product)
     }
 
-    // MARK: - Subscription Management
+    func purchaseLifetime() async throws {
+        guard let product = storeKit.product(for: .lifetime) else {
+            throw SubscriptionError.productNotFound
+        }
+        try await purchase(product)
+    }
+
+    // MARK: - Restore Purchases
     func restorePurchases() async throws {
-        isLoading = true
-        defer { isLoading = false }
-
-        let status = try await stripeService.getSubscriptionStatus()
-
-        switch status {
-        case .active, .trialing:
-            currentTier = .pro
-            let expirationDate = Calendar.current.date(byAdding: .month, value: 1, to: Date()) ?? Date()
-            userProfile?.upgradeToProWithStripe(customerId: "", expiresAt: expirationDate)
-        case .pastDue, .canceled, .none:
-            currentTier = .free
-            userProfile?.cancelSubscription()
-        }
-
-        if let profile = userProfile {
-            updateState(from: profile)
-        }
+        try await storeKit.restorePurchases()
     }
 
-    func cancelSubscription() async throws {
-        isLoading = true
-        defer { isLoading = false }
-
-        // In production, call Stripe to cancel
-        // try await stripeService.cancelSubscription(subscriptionId: "sub_xxx")
-
-        currentTier = .free
-        userProfile?.cancelSubscription()
-
-        if let profile = userProfile {
-            updateState(from: profile)
-        }
-    }
-
-    private func syncSubscriptionStatus() async {
-        do {
-            let status = try await stripeService.getSubscriptionStatus()
-            switch status {
-            case .active, .trialing:
-                currentTier = .pro
-            case .pastDue, .canceled, .none:
-                currentTier = .free
-            }
-        } catch {
-            // Silently fail - use cached state
-        }
+    // MARK: - Manage Subscriptions
+    func manageSubscriptions() async {
+        await storeKit.manageSubscriptions()
     }
 
     // MARK: - Daily Reset
@@ -224,12 +232,26 @@ final class SubscriptionManager: ObservableObject {
     }
 }
 
+// MARK: - Subscription Errors
+enum SubscriptionError: LocalizedError {
+    case productNotFound
+    case purchaseFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .productNotFound:
+            return "Product not available. Please try again later."
+        case .purchaseFailed:
+            return "Purchase failed. Please try again."
+        }
+    }
+}
+
 // MARK: - Paywall Trigger Points
 extension SubscriptionManager {
     enum PaywallTrigger: String {
         case aiQuestionLimit = "ai_question_limit"
         case patternWhisperer = "pattern_whisperer"
-        case cloudSync = "cloud_sync"
         case advancedAnalytics = "advanced_analytics"
 
         var title: String {
@@ -238,8 +260,6 @@ extension SubscriptionManager {
                 return "Unlock Unlimited AI Questions"
             case .patternWhisperer:
                 return "Unlock Pattern Whisperer"
-            case .cloudSync:
-                return "Unlock Cloud Sync"
             case .advancedAnalytics:
                 return "Unlock Advanced Analytics"
             }
@@ -251,16 +271,24 @@ extension SubscriptionManager {
                 return "You've used all your free AI questions for today. Upgrade to Pro for unlimited access to your personal parenting expert."
             case .patternWhisperer:
                 return "Pattern Whisperer analyzes your baby's data to find hidden patterns and provide actionable insights."
-            case .cloudSync:
-                return "Share your baby's logs with co-parents and caregivers securely in the cloud."
             case .advancedAnalytics:
                 return "Get detailed charts, trends, and comparisons to track your baby's development."
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .aiQuestionLimit:
+                return "bubble.left.and.bubble.right.fill"
+            case .patternWhisperer:
+                return "wand.and.stars"
+            case .advancedAnalytics:
+                return "chart.xyaxis.line"
             }
         }
     }
 
     func triggerPaywall(for trigger: PaywallTrigger) {
-        // Analytics tracking would go here
         showPaywall = true
     }
 }

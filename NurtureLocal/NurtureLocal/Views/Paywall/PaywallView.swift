@@ -2,48 +2,35 @@
 //  PaywallView.swift
 //  NurtureLocal
 //
-//  Beautiful subscription paywall styled with Liquid Glass aesthetic
+//  Beautiful subscription paywall using StoreKit 2 (100% on-device)
 //
 
 import SwiftUI
+import StoreKit
 
 struct PaywallView: View {
     @EnvironmentObject private var subscriptionManager: SubscriptionManager
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dismiss) var dismiss
 
-    @State private var selectedPlan: PlanOption = .monthly
+    @StateObject private var storeKit = StoreKitManager.shared
+    @State private var selectedProduct: Product?
     @State private var isProcessing = false
     @State private var showError = false
     @State private var errorMessage = ""
 
-    enum PlanOption {
-        case monthly, yearly
-    }
-
     var body: some View {
         NavigationStack {
             ZStack {
-                // Background
                 AnimatedGradientBackground()
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 32) {
-                        // Hero Section
                         heroSection
-
-                        // Plan Selection
                         planSelectionSection
-
-                        // Features List
                         featuresSection
-
-                        // Subscribe Button
                         subscribeButton
-
-                        // Terms
                         termsSection
-
                         Spacer(minLength: 40)
                     }
                     .padding(.horizontal, 24)
@@ -54,9 +41,7 @@ struct PaywallView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Restore") {
-                        Task {
-                            await restorePurchases()
-                        }
+                        Task { await restorePurchases() }
                     }
                     .font(NurtureTypography.subheadline)
                     .foregroundColor(NurtureColors.sageFallback)
@@ -77,13 +62,18 @@ struct PaywallView: View {
             } message: {
                 Text(errorMessage)
             }
+            .onAppear {
+                // Pre-select monthly plan
+                if selectedProduct == nil {
+                    selectedProduct = storeKit.product(for: .proMonthly)
+                }
+            }
         }
     }
 
     // MARK: - Hero Section
     private var heroSection: some View {
         VStack(spacing: 16) {
-            // Icon
             ZStack {
                 Circle()
                     .fill(
@@ -121,34 +111,46 @@ struct PaywallView: View {
         }
     }
 
-    // MARK: - Plan Selection
+    // MARK: - Plan Selection (StoreKit Products)
     private var planSelectionSection: some View {
-        HStack(spacing: 16) {
-            // Monthly Plan
-            PlanCard(
-                title: "Monthly",
-                price: "$9.99",
-                period: "/month",
-                isSelected: selectedPlan == .monthly,
-                badge: nil
-            ) {
-                withAnimation(.spring(response: 0.3)) {
-                    selectedPlan = .monthly
-                }
-            }
+        VStack(spacing: 12) {
+            if storeKit.isLoading && storeKit.products.isEmpty {
+                ProgressView("Loading plans...")
+                    .padding()
+            } else if storeKit.products.isEmpty {
+                Text("Unable to load subscription options")
+                    .font(NurtureTypography.body)
+                    .foregroundColor(NurtureColors.secondaryText(for: colorScheme))
+                    .padding()
 
-            // Yearly Plan
-            PlanCard(
-                title: "Yearly",
-                price: "$99.99",
-                period: "/year",
-                isSelected: selectedPlan == .yearly,
-                badge: "Save 17%"
-            ) {
-                withAnimation(.spring(response: 0.3)) {
-                    selectedPlan = .yearly
+                Button("Retry") {
+                    Task { await storeKit.loadProducts() }
+                }
+                .buttonStyle(SecondaryButtonStyle())
+            } else {
+                ForEach(storeKit.products, id: \.id) { product in
+                    StoreKitPlanCard(
+                        product: product,
+                        isSelected: selectedProduct?.id == product.id,
+                        badge: badgeFor(product)
+                    ) {
+                        withAnimation(.spring(response: 0.3)) {
+                            selectedProduct = product
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    private func badgeFor(_ product: Product) -> String? {
+        switch product.id {
+        case StoreKitManager.ProductID.proYearly.rawValue:
+            return "Best Value"
+        case StoreKitManager.ProductID.lifetime.rawValue:
+            return "One Time"
+        default:
+            return nil
         }
     }
 
@@ -160,10 +162,10 @@ struct PaywallView: View {
                 .foregroundColor(NurtureColors.text(for: colorScheme))
 
             VStack(spacing: 12) {
-                FeatureRow(icon: "bubble.left.and.bubble.right.fill", title: "Unlimited AI Questions", description: "Ask your parenting expert anytime")
+                FeatureRow(icon: "bubble.left.and.bubble.right.fill", title: "Unlimited AI Questions", description: "Ask your parenting expert anytime, even at 2 AM")
                 FeatureRow(icon: "wand.and.stars", title: "Pattern Whisperer", description: "AI-powered insights from your baby's data")
                 FeatureRow(icon: "chart.xyaxis.line", title: "Advanced Analytics", description: "Detailed charts and trend analysis")
-                FeatureRow(icon: "icloud.fill", title: "Cloud Sync", description: "Share with co-parents and caregivers")
+                FeatureRow(icon: "cpu.fill", title: "100% On-Device AI", description: "Complete privacy - data never leaves your phone")
                 FeatureRow(icon: "bell.badge.fill", title: "Smart Reminders", description: "Personalized feeding & sleep alerts")
             }
             .padding(20)
@@ -174,16 +176,17 @@ struct PaywallView: View {
     // MARK: - Subscribe Button
     private var subscribeButton: some View {
         Button {
-            Task {
-                await subscribe()
-            }
+            Task { await subscribe() }
         } label: {
             HStack {
                 if isProcessing {
                     ProgressView()
                         .tint(.white)
+                } else if let product = selectedProduct {
+                    Text("Continue - \(product.displayPrice)")
+                        .font(NurtureTypography.buttonText)
                 } else {
-                    Text("Start Pro - \(selectedPlan == .monthly ? "$9.99/mo" : "$99.99/yr")")
+                    Text("Select a Plan")
                         .font(NurtureTypography.buttonText)
                 }
             }
@@ -191,7 +194,9 @@ struct PaywallView: View {
             .padding(.vertical, 18)
             .background(
                 LinearGradient(
-                    colors: [NurtureColors.sageFallback, NurtureColors.sageFallback.opacity(0.8)],
+                    colors: selectedProduct != nil
+                        ? [NurtureColors.sageFallback, NurtureColors.sageFallback.opacity(0.8)]
+                        : [Color.gray.opacity(0.5), Color.gray.opacity(0.3)],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
@@ -200,45 +205,53 @@ struct PaywallView: View {
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .shadow(color: NurtureColors.sageFallback.opacity(0.3), radius: 10, y: 5)
         }
-        .disabled(isProcessing)
+        .disabled(isProcessing || selectedProduct == nil)
     }
 
     // MARK: - Terms Section
     private var termsSection: some View {
         VStack(spacing: 8) {
-            Text("Cancel anytime. Subscription auto-renews.")
-                .font(NurtureTypography.caption)
-                .foregroundColor(NurtureColors.secondaryText(for: colorScheme))
+            if let product = selectedProduct, product.subscription != nil {
+                Text("Cancel anytime. Subscription auto-renews.")
+                    .font(NurtureTypography.caption)
+                    .foregroundColor(NurtureColors.secondaryText(for: colorScheme))
+            }
 
             HStack(spacing: 16) {
-                Button("Terms of Service") {
-                    // Open terms
-                }
-                .font(NurtureTypography.caption)
+                Link("Terms of Service", destination: URL(string: "https://apple.com/legal/internet-services/itunes/dev/stdeula/")!)
+                    .font(NurtureTypography.caption)
 
-                Button("Privacy Policy") {
-                    // Open privacy
-                }
-                .font(NurtureTypography.caption)
+                Link("Privacy Policy", destination: URL(string: "https://nurturelocal.app/privacy")!)
+                    .font(NurtureTypography.caption)
             }
             .foregroundColor(NurtureColors.sageFallback)
+
+            Text("Payment will be charged to your Apple ID account at the confirmation of purchase. Subscription automatically renews unless it is canceled at least 24 hours before the end of the current period.")
+                .font(.system(size: 10))
+                .foregroundColor(NurtureColors.secondaryText(for: colorScheme).opacity(0.7))
+                .multilineTextAlignment(.center)
+                .padding(.top, 8)
         }
     }
 
     // MARK: - Actions
     private func subscribe() async {
+        guard let product = selectedProduct else { return }
+
         isProcessing = true
         defer { isProcessing = false }
 
         do {
-            if selectedPlan == .monthly {
-                try await subscriptionManager.purchaseProMonthly()
-            } else {
-                try await subscriptionManager.purchaseProYearly()
+            try await subscriptionManager.purchase(product)
+            if subscriptionManager.isPro {
+                dismiss()
             }
-            dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            if case PurchaseError.pending = error {
+                errorMessage = "Purchase is pending approval. You'll be notified when it completes."
+            } else {
+                errorMessage = error.localizedDescription
+            }
             showError = true
         }
     }
@@ -251,6 +264,9 @@ struct PaywallView: View {
             try await subscriptionManager.restorePurchases()
             if subscriptionManager.isPro {
                 dismiss()
+            } else {
+                errorMessage = "No previous purchases found."
+                showError = true
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -259,11 +275,9 @@ struct PaywallView: View {
     }
 }
 
-// MARK: - Plan Card
-struct PlanCard: View {
-    let title: String
-    let price: String
-    let period: String
+// MARK: - StoreKit Plan Card
+struct StoreKitPlanCard: View {
+    let product: Product
     let isSelected: Bool
     let badge: String?
     let action: () -> Void
@@ -272,38 +286,52 @@ struct PlanCard: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 8) {
-                if let badge = badge {
-                    Text(badge)
-                        .font(NurtureTypography.caption2)
-                        .fontWeight(.semibold)
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(NurtureColors.milestoneGold)
-                        .clipShape(Capsule())
-                } else {
-                    Spacer()
-                        .frame(height: 20)
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(product.displayName)
+                            .font(NurtureTypography.headline)
+                            .foregroundColor(NurtureColors.text(for: colorScheme))
+
+                        if let badge = badge {
+                            Text(badge)
+                                .font(NurtureTypography.caption2)
+                                .fontWeight(.semibold)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(NurtureColors.milestoneGold)
+                                .clipShape(Capsule())
+                        }
+                    }
+
+                    Text(product.description)
+                        .font(NurtureTypography.caption)
+                        .foregroundColor(NurtureColors.secondaryText(for: colorScheme))
+                        .lineLimit(2)
                 }
 
-                Text(title)
-                    .font(NurtureTypography.subheadline)
-                    .foregroundColor(NurtureColors.secondaryText(for: colorScheme))
+                Spacer()
 
-                HStack(alignment: .bottom, spacing: 2) {
-                    Text(price)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(product.displayPrice)
                         .font(NurtureTypography.title2)
                         .foregroundColor(NurtureColors.text(for: colorScheme))
 
-                    Text(period)
-                        .font(NurtureTypography.caption)
-                        .foregroundColor(NurtureColors.secondaryText(for: colorScheme))
-                        .padding(.bottom, 2)
+                    if let period = product.periodText {
+                        Text("/\(period)")
+                            .font(NurtureTypography.caption)
+                            .foregroundColor(NurtureColors.secondaryText(for: colorScheme))
+                    }
                 }
+
+                // Selection indicator
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 24))
+                    .foregroundColor(isSelected ? NurtureColors.sageFallback : NurtureColors.secondaryText(for: colorScheme).opacity(0.3))
+                    .padding(.leading, 8)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 20)
+            .padding(16)
             .background {
                 RoundedRectangle(cornerRadius: 16)
                     .fill(isSelected
@@ -354,6 +382,20 @@ struct FeatureRow: View {
             Image(systemName: "checkmark.circle.fill")
                 .foregroundColor(NurtureColors.diaperGreen)
         }
+    }
+}
+
+// MARK: - Secondary Button Style
+struct SecondaryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(NurtureTypography.buttonText)
+            .foregroundColor(NurtureColors.sageFallback)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+            .background(NurtureColors.sageFallback.opacity(0.1))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .scaleEffect(configuration.isPressed ? 0.95 : 1)
     }
 }
 

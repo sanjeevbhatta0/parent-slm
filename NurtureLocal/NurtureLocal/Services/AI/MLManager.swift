@@ -2,16 +2,16 @@
 //  MLManager.swift
 //  NurtureLocal
 //
-//  On-device AI inference manager for Llama 3.2 1B
-//  Uses ExecuTorch with 4-bit quantization for optimal performance
+//  On-device AI inference manager using llama.cpp
+//  Supports Llama 3.2 1B with 4-bit quantization for optimal iOS performance
 //
 
 import Foundation
 import Combine
 import os.log
 
-/// MLManager handles all on-device LLM inference using ExecuTorch
-/// Designed for privacy-first operation with no network calls
+/// MLManager handles all on-device LLM inference
+/// Uses llama.cpp for efficient inference with GGUF quantized models
 @MainActor
 final class MLManager: ObservableObject {
     // MARK: - Singleton
@@ -23,23 +23,16 @@ final class MLManager: ObservableObject {
     @Published private(set) var loadingProgress: Double = 0.0
     @Published private(set) var loadingStatus: String = "Not loaded"
     @Published private(set) var lastError: MLError?
+    @Published private(set) var modelInfo: ModelInfo?
 
     // MARK: - Private Properties
-    private var executorchModule: ExecutorchModule?
-    private var tokenizer: LlamaTokenizer?
-    private var generationTask: Task<Void, Never>?
+    private var llamaContext: LlamaContext?
     private let logger = Logger(subsystem: "com.nurturelocal", category: "MLManager")
+    private let modelDownloadManager = ModelDownloadManager.shared
 
-    // Model Configuration for Llama 3.2 1B (4-bit quantized)
-    private let config = ModelConfig(
-        modelName: "llama-3.2-1b-instruct",
-        quantization: .int4,
-        contextLength: 2048,
-        maxNewTokens: 512,
-        temperature: 0.7,
-        topP: 0.9,
-        repetitionPenalty: 1.1
-    )
+    // Model Configuration
+    private let modelFileName = "llama-3.2-1b-instruct-q4_k_m.gguf"
+    private let expectedModelSize: Int64 = 750_000_000 // ~750MB for Q4_K_M
 
     // MARK: - System Prompt
     private let systemPrompt = """
@@ -50,11 +43,12 @@ final class MLManager: ObservableObject {
     - Always be warm, empathetic, and non-judgmental
     - Provide evidence-based advice when possible
     - Acknowledge parental instincts and validate concerns
-    - For medical emergencies, always recommend contacting a healthcare provider
+    - For medical emergencies, always recommend contacting a healthcare provider immediately
     - Consider the baby's specific context (age, recent logs) when giving advice
-    - Keep responses concise but thorough
+    - Keep responses concise but thorough (2-3 paragraphs max)
     - Use simple language, avoid medical jargon when possible
     - Never diagnose conditions - suggest consulting professionals for concerns
+    - If unsure, say so and recommend professional consultation
 
     Remember: You are a supportive guide, not a replacement for medical professionals.
     """
@@ -64,6 +58,15 @@ final class MLManager: ObservableObject {
         logger.info("MLManager initialized")
     }
 
+    // MARK: - Model State
+    var isModelAvailable: Bool {
+        modelDownloadManager.isModelDownloaded(modelFileName)
+    }
+
+    var downloadProgress: Double {
+        modelDownloadManager.downloadProgress
+    }
+
     // MARK: - Model Loading
     func loadModel() async throws {
         guard !isModelLoaded else {
@@ -71,54 +74,84 @@ final class MLManager: ObservableObject {
             return
         }
 
-        loadingStatus = "Preparing model..."
-        loadingProgress = 0.0
-
         do {
-            // Step 1: Locate model file
+            // Step 1: Check if model exists, download if needed
+            if !isModelAvailable {
+                loadingStatus = "Model not found. Please download first."
+                throw MLError.modelNotFound
+            }
+
+            // Step 2: Get model path
             loadingStatus = "Locating model file..."
             loadingProgress = 0.1
             let modelPath = try getModelPath()
             logger.info("Model path: \(modelPath)")
 
-            // Step 2: Initialize tokenizer
-            loadingStatus = "Loading tokenizer..."
-            loadingProgress = 0.3
-            tokenizer = try await loadTokenizer()
-            logger.info("Tokenizer loaded successfully")
+            // Step 3: Initialize llama.cpp context
+            loadingStatus = "Initializing inference engine..."
+            loadingProgress = 0.2
 
-            // Step 3: Load ExecuTorch module with 4-bit quantized weights
+            let config = LlamaConfig.default
+            llamaContext = LlamaContext(config: config)
+
+            // Step 4: Load model with progress tracking
             loadingStatus = "Loading model weights..."
-            loadingProgress = 0.5
-            executorchModule = try await loadExecutorchModule(from: modelPath)
-            logger.info("ExecuTorch module loaded")
+            try llamaContext?.load(from: modelPath) { [weak self] progress in
+                Task { @MainActor in
+                    self?.loadingProgress = 0.2 + Double(progress) * 0.7
+                }
+            }
 
-            // Step 4: Warm up the model
+            // Step 5: Warmup
             loadingStatus = "Warming up model..."
-            loadingProgress = 0.8
+            loadingProgress = 0.95
             try await warmupModel()
 
-            // Step 5: Complete
+            // Complete
             loadingProgress = 1.0
             loadingStatus = "Model ready"
             isModelLoaded = true
-            logger.info("Model loaded successfully and ready for inference")
+
+            // Update model info
+            if let context = llamaContext {
+                modelInfo = ModelInfo(
+                    name: "Llama 3.2 1B Instruct",
+                    quantization: "Q4_K_M",
+                    contextLength: Int(context.contextSize),
+                    vocabSize: Int(context.vocabSize),
+                    isLoaded: true,
+                    memoryUsageMB: 750
+                )
+            }
+
+            logger.info("Model loaded successfully")
 
         } catch {
-            lastError = .modelLoadFailed(error.localizedDescription)
+            lastError = error as? MLError ?? .modelLoadFailed(error.localizedDescription)
             loadingStatus = "Failed to load model"
+            loadingProgress = 0
             logger.error("Failed to load model: \(error.localizedDescription)")
             throw error
         }
     }
 
-    // MARK: - Inference
+    func unloadModel() {
+        llamaContext?.unload()
+        llamaContext = nil
+        isModelLoaded = false
+        modelInfo = nil
+        loadingStatus = "Not loaded"
+        loadingProgress = 0
+        logger.info("Model unloaded")
+    }
+
+    // MARK: - Generation
     func generate(
         prompt: String,
         context: ChatContext? = nil,
         onToken: @escaping (String) -> Void
     ) async throws -> GenerationResult {
-        guard isModelLoaded else {
+        guard isModelLoaded, let llamaContext = llamaContext else {
             throw MLError.modelNotLoaded
         }
 
@@ -129,102 +162,52 @@ final class MLManager: ObservableObject {
         isGenerating = true
         defer { isGenerating = false }
 
-        let startTime = Date()
-        var generatedTokens: [String] = []
+        // Build full prompt with Llama 3.2 chat format
+        let fullPrompt = buildPrompt(userMessage: prompt, context: context)
+        logger.debug("Prompt length: \(fullPrompt.count) characters")
 
-        do {
-            // Build the full prompt with context
-            let fullPrompt = buildPrompt(userMessage: prompt, context: context)
-            logger.debug("Full prompt length: \(fullPrompt.count) characters")
+        // Configure generation parameters
+        var params = GenerationParams.chat
+        params.maxTokens = 512
+        params.temperature = 0.7
+        params.topP = 0.9
+        params.stopSequences = ["<|eot_id|>", "<|end_of_text|>", "User:", "Human:"]
 
-            // Tokenize input
-            guard let tokenizer = tokenizer else {
-                throw MLError.tokenizerNotLoaded
-            }
+        // Generate
+        let result = try await llamaContext.generate(
+            prompt: fullPrompt,
+            params: params,
+            onToken: onToken
+        )
 
-            let inputTokens = try tokenizer.encode(fullPrompt)
-            logger.debug("Input tokens: \(inputTokens.count)")
+        logger.info("Generated \(result.tokenCount) tokens in \(result.responseTimeMs)ms (\(String(format: "%.1f", result.tokensPerSecond)) tok/s)")
 
-            // Check context length
-            guard inputTokens.count < config.contextLength - config.maxNewTokens else {
-                throw MLError.contextTooLong
-            }
-
-            // Generate tokens
-            var currentTokens = inputTokens
-            var outputTokens: [Int] = []
-
-            for _ in 0..<config.maxNewTokens {
-                // Check for cancellation
-                try Task.checkCancellation()
-
-                // Forward pass through the model
-                guard let module = executorchModule else {
-                    throw MLError.modelNotLoaded
-                }
-
-                let logits = try await module.forward(tokens: currentTokens)
-
-                // Sample next token with temperature and top-p
-                let nextToken = sampleToken(
-                    logits: logits,
-                    temperature: config.temperature,
-                    topP: config.topP
-                )
-
-                // Check for end of sequence
-                if tokenizer.isEndOfSequence(nextToken) {
-                    break
-                }
-
-                // Decode and emit token
-                let tokenString = try tokenizer.decode([nextToken])
-                generatedTokens.append(tokenString)
-                onToken(tokenString)
-
-                outputTokens.append(nextToken)
-                currentTokens = inputTokens + outputTokens
-            }
-
-            let endTime = Date()
-            let responseTimeMs = Int(endTime.timeIntervalSince(startTime) * 1000)
-            let fullResponse = generatedTokens.joined()
-
-            logger.info("Generation complete: \(outputTokens.count) tokens in \(responseTimeMs)ms")
-
-            return GenerationResult(
-                text: fullResponse,
-                tokenCount: outputTokens.count,
-                responseTimeMs: responseTimeMs,
-                tokensPerSecond: Double(outputTokens.count) / (Double(responseTimeMs) / 1000.0)
-            )
-
-        } catch is CancellationError {
-            logger.info("Generation cancelled")
-            throw MLError.generationCancelled
-        } catch {
-            logger.error("Generation failed: \(error.localizedDescription)")
-            throw MLError.generationFailed(error.localizedDescription)
-        }
+        return GenerationResult(
+            text: result.text,
+            tokenCount: result.tokenCount,
+            responseTimeMs: result.responseTimeMs,
+            tokensPerSecond: result.tokensPerSecond
+        )
     }
 
     func cancelGeneration() {
-        generationTask?.cancel()
-        generationTask = nil
+        llamaContext?.cancel()
         isGenerating = false
+        logger.info("Generation cancelled")
     }
 
     // MARK: - Private Methods
     private func buildPrompt(userMessage: String, context: ChatContext?) -> String {
         var prompt = "<|begin_of_text|>"
 
-        // System prompt
+        // System message
         prompt += "<|start_header_id|>system<|end_header_id|>\n\n"
         prompt += systemPrompt
 
-        // Add context if available
+        // Add baby context if available (RAG)
         if let context = context {
-            prompt += "\n\n" + context.toContextString()
+            prompt += "\n\n--- Current Baby Context ---\n"
+            prompt += context.toContextString()
         }
 
         prompt += "<|eot_id|>"
@@ -234,130 +217,40 @@ final class MLManager: ObservableObject {
         prompt += userMessage
         prompt += "<|eot_id|>"
 
-        // Assistant prompt
+        // Assistant turn start
         prompt += "<|start_header_id|>assistant<|end_header_id|>\n\n"
 
         return prompt
     }
 
     private func getModelPath() throws -> String {
-        // Look for the model file in the app bundle or documents directory
-        let modelFileName = "llama-3.2-1b-instruct-q4.pte" // ExecuTorch format
-
-        // Check bundle first
-        if let bundlePath = Bundle.main.path(forResource: "llama-3.2-1b-instruct-q4", ofType: "pte") {
+        // Check bundle first (for bundled models)
+        if let bundlePath = Bundle.main.path(forResource: "llama-3.2-1b-instruct-q4_k_m", ofType: "gguf") {
             return bundlePath
         }
 
-        // Check documents directory (for downloaded models)
-        let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let modelPath = documentsPath.appendingPathComponent("Models/\(modelFileName)")
-
-        if FileManager.default.fileExists(atPath: modelPath.path) {
-            return modelPath.path
+        // Check downloads directory
+        let downloadPath = modelDownloadManager.modelPath(for: modelFileName)
+        if FileManager.default.fileExists(atPath: downloadPath.path) {
+            return downloadPath.path
         }
 
         throw MLError.modelNotFound
     }
 
-    private func loadTokenizer() async throws -> LlamaTokenizer {
-        // Load the tokenizer from bundled resources
-        guard let tokenizerPath = Bundle.main.path(forResource: "tokenizer", ofType: "model") else {
-            throw MLError.tokenizerNotFound
-        }
-        return try LlamaTokenizer(modelPath: tokenizerPath)
-    }
-
-    private func loadExecutorchModule(from path: String) async throws -> ExecutorchModule {
-        // Load the ExecuTorch model with 4-bit quantization
-        return try ExecutorchModule(modelPath: path, quantization: config.quantization)
-    }
-
     private func warmupModel() async throws {
-        // Run a short inference to warm up the model
-        guard let tokenizer = tokenizer, let module = executorchModule else { return }
+        guard let llamaContext = llamaContext else { return }
 
-        let warmupTokens = try tokenizer.encode("Hello")
-        _ = try await module.forward(tokens: warmupTokens)
-    }
-
-    private func sampleToken(logits: [Float], temperature: Double, topP: Double) -> Int {
-        // Apply temperature
-        var scaledLogits = logits.map { Float($0) / Float(temperature) }
-
-        // Softmax
-        let maxLogit = scaledLogits.max() ?? 0
-        scaledLogits = scaledLogits.map { exp($0 - maxLogit) }
-        let sumExp = scaledLogits.reduce(0, +)
-        var probs = scaledLogits.map { $0 / sumExp }
-
-        // Top-p (nucleus) sampling
-        let sortedIndices = probs.indices.sorted { probs[$0] > probs[$1] }
-        var cumulativeProb: Float = 0.0
-        var topPIndices: [Int] = []
-
-        for idx in sortedIndices {
-            topPIndices.append(idx)
-            cumulativeProb += probs[idx]
-            if cumulativeProb >= Float(topP) {
-                break
-            }
-        }
-
-        // Renormalize probabilities
-        let topPSum = topPIndices.map { probs[$0] }.reduce(0, +)
-        for idx in topPIndices {
-            probs[idx] /= topPSum
-        }
-
-        // Sample from the distribution
-        let random = Float.random(in: 0..<1)
-        var cumulative: Float = 0.0
-
-        for idx in topPIndices {
-            cumulative += probs[idx]
-            if random < cumulative {
-                return idx
-            }
-        }
-
-        return topPIndices.last ?? 0
-    }
-
-    // MARK: - Model Info
-    var modelInfo: ModelInfo {
-        ModelInfo(
-            name: config.modelName,
-            quantization: config.quantization.rawValue,
-            contextLength: config.contextLength,
-            isLoaded: isModelLoaded,
-            memoryUsageMB: estimatedMemoryUsage
+        // Quick warmup with minimal tokens
+        _ = try await llamaContext.generate(
+            prompt: "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+            params: GenerationParams(maxTokens: 5, temperature: 0.1, topP: 1.0, topK: 1, repeatPenalty: 1.0, repeatLastN: 0, stopSequences: []),
+            onToken: { _ in }
         )
-    }
-
-    private var estimatedMemoryUsage: Int {
-        // Llama 3.2 1B with 4-bit quantization: ~700MB
-        isModelLoaded ? 700 : 0
     }
 }
 
 // MARK: - Supporting Types
-struct ModelConfig {
-    let modelName: String
-    let quantization: QuantizationType
-    let contextLength: Int
-    let maxNewTokens: Int
-    let temperature: Double
-    let topP: Double
-    let repetitionPenalty: Double
-}
-
-enum QuantizationType: String {
-    case float16 = "FP16"
-    case int8 = "INT8"
-    case int4 = "INT4"
-}
-
 struct GenerationResult {
     let text: String
     let tokenCount: Int
@@ -369,6 +262,7 @@ struct ModelInfo {
     let name: String
     let quantization: String
     let contextLength: Int
+    let vocabSize: Int
     let isLoaded: Bool
     let memoryUsageMB: Int
 }
@@ -383,11 +277,13 @@ enum MLError: LocalizedError {
     case generationFailed(String)
     case generationCancelled
     case alreadyGenerating
+    case downloadFailed(String)
+    case insufficientStorage
 
     var errorDescription: String? {
         switch self {
         case .modelNotFound:
-            return "Model file not found. Please ensure the model is downloaded."
+            return "Model file not found. Please download the AI model first."
         case .modelNotLoaded:
             return "Model is not loaded. Please wait for the model to load."
         case .modelLoadFailed(let reason):
@@ -397,76 +293,17 @@ enum MLError: LocalizedError {
         case .tokenizerNotLoaded:
             return "Tokenizer is not loaded."
         case .contextTooLong:
-            return "Input is too long for the model's context window."
+            return "Your message is too long. Please try a shorter question."
         case .generationFailed(let reason):
             return "Generation failed: \(reason)"
         case .generationCancelled:
-            return "Generation was cancelled."
+            return "Response generation was cancelled."
         case .alreadyGenerating:
-            return "A generation is already in progress."
+            return "Already generating a response. Please wait."
+        case .downloadFailed(let reason):
+            return "Download failed: \(reason)"
+        case .insufficientStorage:
+            return "Not enough storage space. The AI model requires ~750MB."
         }
-    }
-}
-
-// MARK: - ExecuTorch Module Wrapper
-/// Wrapper for the ExecuTorch runtime
-/// This would be implemented using the actual ExecuTorch Swift bindings
-class ExecutorchModule {
-    private let modelPath: String
-    private let quantization: QuantizationType
-
-    // In production, this would hold the actual ExecuTorch Module reference
-    // private var module: ETModule?
-
-    init(modelPath: String, quantization: QuantizationType) throws {
-        self.modelPath = modelPath
-        self.quantization = quantization
-
-        // Initialize ExecuTorch runtime
-        // In production:
-        // self.module = try ETModule(filePath: modelPath)
-    }
-
-    func forward(tokens: [Int]) async throws -> [Float] {
-        // In production, this would:
-        // 1. Convert tokens to tensor
-        // 2. Run forward pass through ExecuTorch
-        // 3. Return logits
-
-        // Placeholder implementation
-        return Array(repeating: 0.0, count: 128256) // Llama 3.2 vocab size
-    }
-}
-
-// MARK: - Llama Tokenizer Wrapper
-/// Wrapper for the Llama tokenizer
-/// Uses SentencePiece or tiktoken under the hood
-class LlamaTokenizer {
-    private let modelPath: String
-
-    // Special token IDs for Llama 3.2
-    private let bosTokenId = 128000
-    private let eosTokenId = 128001
-    private let padTokenId = 128002
-
-    init(modelPath: String) throws {
-        self.modelPath = modelPath
-        // In production: Load SentencePiece model
-    }
-
-    func encode(_ text: String) throws -> [Int] {
-        // In production: Use actual tokenizer
-        // Placeholder: Simple character-based encoding
-        return text.unicodeScalars.map { Int($0.value) % 32000 }
-    }
-
-    func decode(_ tokens: [Int]) throws -> String {
-        // In production: Use actual tokenizer
-        // Placeholder
-        return tokens.compactMap { UnicodeScalar($0 % 128) }.map { String($0) }.joined()
-    }
-
-    func isEndOfSequence(_ token: Int) -> Bool {
-        return token == eosTokenId
     }
 }
