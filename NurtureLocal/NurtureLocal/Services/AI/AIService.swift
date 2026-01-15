@@ -3,6 +3,7 @@
 //  NurtureLocal
 //
 //  High-level AI service that coordinates ML inference with data context
+//  Supports both AI-powered chat and algorithmic pattern analysis
 //
 
 import Foundation
@@ -14,16 +15,19 @@ import Combine
 final class AIService: ObservableObject {
     // MARK: - Dependencies
     private let mlManager: MLManager
+    private let patternAnalyzer = PatternAnalyzer()
     private var modelContext: ModelContext?
 
     // MARK: - Published State
     @Published private(set) var isReady: Bool = false
     @Published private(set) var isProcessing: Bool = false
+    @Published private(set) var isModelAvailable: Bool = false
     @Published var currentResponse: String = ""
 
     // MARK: - Initialization
     init(mlManager: MLManager = .shared) {
         self.mlManager = mlManager
+        self.isModelAvailable = mlManager.isModelAvailable
     }
 
     func configure(with modelContext: ModelContext) {
@@ -34,6 +38,12 @@ final class AIService: ObservableObject {
     func loadModel() async throws {
         try await mlManager.loadModel()
         isReady = mlManager.isModelLoaded
+        isModelAvailable = mlManager.isModelAvailable
+    }
+
+    func unloadModel() {
+        mlManager.unloadModel()
+        isReady = false
     }
 
     var loadingProgress: Double {
@@ -42,6 +52,10 @@ final class AIService: ObservableObject {
 
     var loadingStatus: String {
         mlManager.loadingStatus
+    }
+
+    var modelInfo: ModelInfo? {
+        mlManager.modelInfo
     }
 
     // MARK: - Chat with RAG
@@ -91,7 +105,100 @@ final class AIService: ObservableObject {
     }
 
     // MARK: - Pattern Analysis (Pattern Whisperer)
-    func analyzePatterns(for baby: Baby) async throws -> PatternAnalysis {
+    /// Analyzes patterns using local algorithmic analysis
+    /// Does not require the AI model to be loaded
+    func analyzePatterns(for baby: Baby, days: Int = 7) async throws -> PatternAnalysisResult {
+        guard let modelContext = modelContext else {
+            throw AIServiceError.contextNotConfigured
+        }
+
+        isProcessing = true
+        defer { isProcessing = false }
+
+        // Fetch logs for analysis
+        let calendar = Calendar.current
+        let startDate = calendar.date(byAdding: .day, value: -days, to: Date())!
+
+        let sleepDescriptor = FetchDescriptor<SleepLog>(
+            predicate: #Predicate { log in
+                log.baby?.id == baby.id && log.startTime >= startDate
+            },
+            sortBy: [SortDescriptor(\.startTime, order: .reverse)]
+        )
+
+        let feedingDescriptor = FetchDescriptor<FeedingLog>(
+            predicate: #Predicate { log in
+                log.baby?.id == baby.id && log.timestamp >= startDate
+            },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+
+        let diaperDescriptor = FetchDescriptor<DiaperLog>(
+            predicate: #Predicate { log in
+                log.baby?.id == baby.id && log.timestamp >= startDate
+            },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+
+        let sleepLogs = try modelContext.fetch(sleepDescriptor)
+        let feedingLogs = try modelContext.fetch(feedingDescriptor)
+        let diaperLogs = try modelContext.fetch(diaperDescriptor)
+
+        // Perform algorithmic analysis (no AI needed)
+        let analysisResult = patternAnalyzer.analyze(
+            baby: baby,
+            sleepLogs: sleepLogs,
+            feedingLogs: feedingLogs,
+            diaperLogs: diaperLogs,
+            days: days
+        )
+
+        return PatternAnalysisResult(
+            summary: analysisResult.summary,
+            sleepPatterns: analysisResult.sleepPatterns.map { pattern in
+                PatternInsight(
+                    category: .sleep,
+                    title: pattern.type.rawValue,
+                    description: pattern.description,
+                    recommendation: pattern.recommendation,
+                    severity: .info,
+                    confidence: pattern.confidence
+                )
+            },
+            feedingPatterns: analysisResult.feedingPatterns.map { pattern in
+                PatternInsight(
+                    category: .feeding,
+                    title: pattern.type.rawValue,
+                    description: pattern.description,
+                    recommendation: pattern.recommendation,
+                    severity: .info,
+                    confidence: pattern.confidence
+                )
+            },
+            alerts: analysisResult.alerts.map { alert in
+                PatternAlert(
+                    severity: AlertSeverity(rawValue: alert.severity.rawValue) ?? .info,
+                    title: alert.title,
+                    description: alert.description,
+                    action: alert.action
+                )
+            },
+            correlations: analysisResult.correlations.map { correlation in
+                PatternCorrelation(
+                    factor1: correlation.factor1,
+                    factor2: correlation.factor2,
+                    relationship: correlation.relationship,
+                    strength: correlation.strength
+                )
+            },
+            generatedAt: analysisResult.generatedAt,
+            dataRangeDays: days
+        )
+    }
+
+    /// AI-enhanced pattern analysis using the LLM
+    /// Requires model to be loaded
+    func aiEnhancedAnalysis(for baby: Baby) async throws -> String {
         guard isReady else {
             throw AIServiceError.modelNotReady
         }
@@ -99,35 +206,27 @@ final class AIService: ObservableObject {
         isProcessing = true
         defer { isProcessing = false }
 
-        // Get comprehensive data for analysis
-        let analysisData = try await gatherAnalysisData(for: baby, days: 7)
+        // First get algorithmic analysis
+        let basicAnalysis = try await analyzePatterns(for: baby)
 
-        let analysisPrompt = """
-        Analyze the following baby care data and identify patterns, trends, and insights.
-        Focus on:
-        1. Sleep patterns and quality trends
-        2. Feeding patterns and any correlations with sleep
-        3. Diaper output patterns (hydration indicators)
-        4. Any concerning patterns that parents should be aware of
-        5. Positive trends to celebrate
+        // Then enhance with AI interpretation
+        let prompt = """
+        Based on this pattern analysis data, provide additional personalized insights and recommendations:
 
-        Data:
-        \(analysisData)
+        \(basicAnalysis.summary)
 
-        Provide a concise summary with actionable insights.
+        Please provide:
+        1. Any additional patterns you notice
+        2. Specific actionable recommendations
+        3. Reassurance about what's going well
         """
 
         var responseText = ""
-        let result = try await mlManager.generate(prompt: analysisPrompt, context: nil) { token in
+        _ = try await mlManager.generate(prompt: prompt, context: nil) { token in
             responseText += token
         }
 
-        // Parse the response into structured insights
-        return PatternAnalysis(
-            rawAnalysis: result.text,
-            generatedAt: Date(),
-            dataRangeHours: 168 // 7 days
-        )
+        return responseText
     }
 
     // MARK: - Context Building (RAG)
@@ -139,7 +238,7 @@ final class AIService: ObservableObject {
         let calendar = Calendar.current
         let last24Hours = calendar.date(byAdding: .hour, value: -24, to: Date())!
 
-        // Fetch recent feeding logs
+        // Fetch recent logs
         let feedingDescriptor = FetchDescriptor<FeedingLog>(
             predicate: #Predicate { log in
                 log.baby?.id == baby.id && log.timestamp >= last24Hours
@@ -148,7 +247,6 @@ final class AIService: ObservableObject {
         )
         let feedingLogs = try modelContext.fetch(feedingDescriptor)
 
-        // Fetch recent sleep logs
         let sleepDescriptor = FetchDescriptor<SleepLog>(
             predicate: #Predicate { log in
                 log.baby?.id == baby.id && log.startTime >= last24Hours
@@ -157,7 +255,6 @@ final class AIService: ObservableObject {
         )
         let sleepLogs = try modelContext.fetch(sleepDescriptor)
 
-        // Fetch recent diaper logs
         let diaperDescriptor = FetchDescriptor<DiaperLog>(
             predicate: #Predicate { log in
                 log.baby?.id == baby.id && log.timestamp >= last24Hours
@@ -203,9 +300,14 @@ final class AIService: ObservableObject {
         var patterns: [String] = []
 
         // Sleep pattern analysis
-        let avgSleep = sleep.compactMap { $0.durationMinutes }.reduce(0, +) / max(sleep.count, 1)
-        if avgSleep < 30 {
-            patterns.append("Short naps observed (avg \(avgSleep) min)")
+        let sleepDurations = sleep.compactMap { $0.durationMinutes }
+        if !sleepDurations.isEmpty {
+            let avgSleep = sleepDurations.reduce(0, +) / sleepDurations.count
+            if avgSleep < 30 {
+                patterns.append("Short naps observed (avg \(avgSleep) min)")
+            } else if avgSleep >= 45 {
+                patterns.append("Good nap duration (avg \(avgSleep) min)")
+            }
         }
 
         // Feeding pattern
@@ -213,79 +315,42 @@ final class AIService: ObservableObject {
             patterns.append("Frequent feeding today (\(feeding.count) times in 24h)")
         } else if feeding.count < 4 && !feeding.isEmpty {
             patterns.append("Fewer feedings than usual (\(feeding.count) in 24h)")
+        } else if feeding.count >= 6 && feeding.count <= 10 {
+            patterns.append("Normal feeding frequency (\(feeding.count) in 24h)")
         }
 
         // Diaper output
         let wetCount = diaper.filter { $0.type == .wet || $0.type == .both }.count
         if wetCount < 4 {
             patterns.append("Fewer wet diapers than expected (\(wetCount) in 24h) - monitor hydration")
+        } else if wetCount >= 6 {
+            patterns.append("Good hydration (\(wetCount) wet diapers)")
         }
 
         return patterns
     }
-
-    private func gatherAnalysisData(for baby: Baby, days: Int) async throws -> String {
-        guard let modelContext = modelContext else {
-            throw AIServiceError.contextNotConfigured
-        }
-
-        let calendar = Calendar.current
-        let startDate = calendar.date(byAdding: .day, value: -days, to: Date())!
-
-        // Simplified data gathering - in production would be more comprehensive
-        var analysisText = "Baby: \(baby.name), Age: \(baby.ageDescription)\n\n"
-
-        // Fetch and summarize data by day
-        for dayOffset in 0..<days {
-            guard let dayStart = calendar.date(byAdding: .day, value: -dayOffset, to: calendar.startOfDay(for: Date())),
-                  let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) else { continue }
-
-            let feedingDescriptor = FetchDescriptor<FeedingLog>(
-                predicate: #Predicate { log in
-                    log.baby?.id == baby.id &&
-                    log.timestamp >= dayStart &&
-                    log.timestamp < dayEnd
-                }
-            )
-
-            let sleepDescriptor = FetchDescriptor<SleepLog>(
-                predicate: #Predicate { log in
-                    log.baby?.id == baby.id &&
-                    log.startTime >= dayStart &&
-                    log.startTime < dayEnd
-                }
-            )
-
-            let feedingCount = try modelContext.fetchCount(feedingDescriptor)
-            let sleepLogs = try modelContext.fetch(sleepDescriptor)
-            let totalSleep = sleepLogs.compactMap { $0.durationMinutes }.reduce(0, +)
-
-            let formatter = DateFormatter()
-            formatter.dateFormat = "MMM d"
-
-            analysisText += "\(formatter.string(from: dayStart)): \(feedingCount) feedings, \(totalSleep/60)h \(totalSleep%60)m sleep\n"
-        }
-
-        return analysisText
-    }
 }
 
-// MARK: - Supporting Types
-struct PatternAnalysis {
-    let rawAnalysis: String
+// MARK: - Pattern Analysis Result Types
+struct PatternAnalysisResult {
+    let summary: String
+    let sleepPatterns: [PatternInsight]
+    let feedingPatterns: [PatternInsight]
+    let alerts: [PatternAlert]
+    let correlations: [PatternCorrelation]
     let generatedAt: Date
-    let dataRangeHours: Int
+    let dataRangeDays: Int
 
-    var insights: [PatternInsight] {
-        // In production, parse the raw analysis into structured insights
-        [
-            PatternInsight(
-                category: .sleep,
-                title: "Sleep Pattern Detected",
-                description: rawAnalysis,
-                severity: .info
-            )
-        ]
+    var allPatterns: [PatternInsight] {
+        sleepPatterns + feedingPatterns
+    }
+
+    var hasAlerts: Bool {
+        !alerts.isEmpty
+    }
+
+    var concernAlerts: [PatternAlert] {
+        alerts.filter { $0.severity == .concern }
     }
 }
 
@@ -294,7 +359,25 @@ struct PatternInsight: Identifiable {
     let category: InsightCategory
     let title: String
     let description: String
+    let recommendation: String?
     let severity: InsightSeverity
+    let confidence: Double
+}
+
+struct PatternAlert: Identifiable {
+    let id = UUID()
+    let severity: AlertSeverity
+    let title: String
+    let description: String
+    let action: String?
+}
+
+struct PatternCorrelation: Identifiable {
+    let id = UUID()
+    let factor1: String
+    let factor2: String
+    let relationship: String
+    let strength: Double
 }
 
 enum InsightCategory: String {
@@ -311,6 +394,16 @@ enum InsightCategory: String {
         case .diaper: return "leaf.fill"
         case .development: return "star.fill"
         case .general: return "lightbulb.fill"
+        }
+    }
+
+    var color: String {
+        switch self {
+        case .sleep: return "purple"
+        case .feeding: return "blue"
+        case .diaper: return "green"
+        case .development: return "orange"
+        case .general: return "gray"
         }
     }
 }
@@ -331,10 +424,26 @@ enum InsightSeverity: String {
     }
 }
 
+enum AlertSeverity: String {
+    case info = "Info"
+    case attention = "Attention"
+    case concern = "Concern"
+
+    var icon: String {
+        switch self {
+        case .info: return "info.circle.fill"
+        case .attention: return "exclamationmark.triangle.fill"
+        case .concern: return "exclamationmark.circle.fill"
+        }
+    }
+}
+
+// MARK: - Errors
 enum AIServiceError: LocalizedError {
     case modelNotReady
     case contextNotConfigured
-    case analysisFaile
+    case analysisFailed(String)
+    case insufficientData
 
     var errorDescription: String? {
         switch self {
@@ -342,8 +451,10 @@ enum AIServiceError: LocalizedError {
             return "The AI model is not ready. Please wait for it to load."
         case .contextNotConfigured:
             return "AI service not configured with data context."
-        case .analysisFaile:
-            return "Failed to analyze patterns."
+        case .analysisFailed(let reason):
+            return "Failed to analyze patterns: \(reason)"
+        case .insufficientData:
+            return "Not enough data to perform analysis. Log more activities first."
         }
     }
 }
